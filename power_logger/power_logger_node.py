@@ -27,9 +27,7 @@ import serial
 # Same ESP32 (CP2102N USB-UART bridge) used by reference/pc_logger.py.
 # Override via the 'port' parameter -- prefer a /dev/serial/by-id/... path.
 DEFAULT_PORT = (
-    '/dev/serial/by-id/'
-    'usb-Silicon_Labs_CP2102N_USB_to_UART_Bridge_Controller_'
-    'c8a87815484fea1185da8b8b7d77156c-if00-port0'
+    '/dev/ttyUSB0'
 )
 DEFAULT_BAUDRATE = 115200
 RECONNECT_DELAY_SEC = 2.0
