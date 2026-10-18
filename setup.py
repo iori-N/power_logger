@@ -20,7 +20,7 @@ setup(
     zip_safe=True,
     maintainer='kariko',
     maintainer_email='igarashi.jetson@gmail.com',
-    description='ESP32 current/voltage/power logger publishing bme_common_msgs/PowerLog',
+    description='ESP32 current/voltage/power logger publishing bme_common_msgs/Ina228Measurement',
     license='TODO: License declaration',
     extras_require={
         'test': [

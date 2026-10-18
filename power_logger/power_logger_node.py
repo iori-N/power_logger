@@ -1,25 +1,16 @@
-"""ROS2 node for the ESP32-based current/voltage (power) logger.
-
-Ported from a standalone, ROS2-independent script (reference/pc_logger.py)
-that read CSV lines from an ESP32 over serial and wrote them straight to a
-CSV file. This node performs the same serial read + parse, but publishes a
-bme_common_msgs/PowerLog message instead of writing to a file, so the
-measurement can be captured in rosbag alongside the rest of the vehicle's
-telemetry (e.g. by look_ahead_control's rosbag_recorder_node, which records
-all topics with `ros2 bag record -a`).
-
-ESP32 CSV line format (unchanged from pc_logger.py):
-    esp_ms,bus_V,current_A,power_W
-Lines that are empty, start with '#', or do not have exactly 4 columns are
-skipped, matching pc_logger.py's behavior.
-"""
+"""Read dual INA228 serial data and publish measurements and audit topics."""
 
 from __future__ import annotations
 
+import math
+import re
 import threading
 import time
+import uuid
 
-from bme_common_msgs.msg import PowerLog
+from bme_common_msgs.msg import (
+    Ina228Measurement, PowerLoggerRaw, PowerLoggerSession,
+)
 import rclpy
 from rclpy.node import Node
 import serial
@@ -42,12 +33,26 @@ class PowerLoggerNode(Node):
         # Parameters
         self.declare_parameter('port', DEFAULT_PORT)
         self.declare_parameter('baudrate', DEFAULT_BAUDRATE)
+        self.declare_parameter('session_publish_period', 5.0)
 
         self._port: str = self.get_parameter('port').value
         self._baudrate: int = int(self.get_parameter('baudrate').value)
 
         # Publisher
-        self._pub_power_log = self.create_publisher(PowerLog, 'power_log', 10)
+        self._pub_power_log = self.create_publisher(
+            Ina228Measurement, 'power_log', 100)
+        self._pub_raw = self.create_publisher(
+            PowerLoggerRaw, 'power_logger/raw', 100)
+        self._pub_session = self.create_publisher(
+            PowerLoggerSession, 'power_logger/session', 10)
+        self._lock = threading.RLock()
+        self._buffer = bytearray()
+        self._connected_once = False
+        self._new_session('receiver_start_midstream')
+        period = float(self.get_parameter('session_publish_period').value)
+        if not math.isfinite(period) or period <= 0:
+            raise ValueError('session_publish_period must be positive and finite')
+        self.create_timer(period, self._publish_session)
 
         # Serial port (opened lazily by the read loop below)
         self._ser: serial.Serial | None = None
@@ -63,6 +68,9 @@ class PowerLoggerNode(Node):
         try:
             self._ser = serial.Serial(
                 port=self._port, baudrate=self._baudrate, timeout=1.0)
+            if self._connected_once:
+                self._new_session('serial_reconnect_unknown_boot')
+            self._connected_once = True
             self.get_logger().info(f'Serial port opened: {self._port}')
         except serial.SerialException as e:
             self.get_logger().error(
@@ -84,8 +92,7 @@ class PowerLoggerNode(Node):
                 if not raw:
                     continue  # read timeout, no data
 
-                line = raw.decode('utf-8', errors='ignore').strip()
-                self._handle_line(line)
+                self._feed_bytes(raw)
 
             except serial.SerialException as e:
                 self.get_logger().error(f'Serial error: {e}. Reconnecting...')
@@ -94,6 +101,7 @@ class PowerLoggerNode(Node):
                         self._ser.close()
                     except Exception:
                         pass
+                self._discard_fragment()
                 self._ser = None
                 time.sleep(RECONNECT_DELAY_SEC)
             except Exception as e:
@@ -102,40 +110,125 @@ class PowerLoggerNode(Node):
 
     # ---- Line parsing / publish ----
 
-    def _handle_line(self, line: str) -> None:
-        """Parse one ESP32 CSV line and publish it as a PowerLog message."""
-        if not line or line.startswith('#'):
-            return  # blank line or header/comment line
+    def _new_session(self, reason):
+        """Start a conservative receiver session without inferring sensor resets."""
+        with self._lock:
+            self._session_id = str(uuid.uuid4())
+            self._started_at = self.get_clock().now().to_msg()
+            self._reason = reason
+            self._settings = []
+            self._settings_truncated = False
+            self._last = {}
+            self._publish_session()
 
-        cols = line.split(',')
-        if len(cols) != 4:
-            self.get_logger().warn(
-                f'Malformed power log line, ignoring: {line!r}',
-                throttle_duration_sec=5.0)
-            return
+    def _publish_session(self):
+        """Repeat metadata so a recorder started later receives it too."""
+        with self._lock:
+            msg = PowerLoggerSession()
+            msg.stamp = self.get_clock().now().to_msg()
+            msg.started_at = self._started_at
+            msg.session_id = self._session_id
+            msg.reason = self._reason
+            msg.settings_observed = bool(self._settings)
+            msg.settings_truncated = self._settings_truncated
+            msg.settings = list(self._settings)
+            self._pub_session.publish(msg)
 
-        try:
-            esp_ms = int(cols[0])
-            bus_voltage = float(cols[1])
-            current = float(cols[2])
-            power = float(cols[3])
-        except ValueError:
-            self.get_logger().warn(
-                f'Failed to parse power log line, ignoring: {line!r}',
-                throttle_duration_sec=5.0)
-            return
+    def _publish_raw(self, text, complete=True, stamp=None):
+        """Preserve serial text independently from numeric measurements."""
+        msg = PowerLoggerRaw()
+        msg.stamp = stamp or self.get_clock().now().to_msg()
+        msg.session_id = self._session_id
+        msg.complete = complete
+        msg.text = text
+        self._pub_raw.publish(msg)
 
-        msg = PowerLog()
-        msg.stamp = self.get_clock().now().to_msg()
-        msg.esp_ms = esp_ms
-        msg.bus_voltage = bus_voltage
-        msg.current = current
-        msg.power = power
-        self._pub_power_log.publish(msg)
+    def _discard_fragment(self):
+        """Preserve incomplete bytes without parsing them as a measurement."""
+        if self._buffer:
+            self._publish_raw(self._buffer.decode('utf-8', errors='replace'), False)
+            self._buffer.clear()
+
+    def _feed_bytes(self, data):
+        """Accumulate timeout fragments until LF, accepting CRLF too."""
+        self._buffer.extend(data)
+        while b'\n' in self._buffer:
+            line, _, rest = self._buffer.partition(b'\n')
+            self._buffer = bytearray(rest)
+            self._handle_line(line.decode('utf-8', errors='replace').rstrip('\r'))
+        if len(self._buffer) > 65536:
+            self._discard_fragment()
+
+    def _handle_line(self, line):
+        """Validate one complete row, preserving errors, signs and counters."""
+        with self._lock:
+            stamp = self.get_clock().now().to_msg()
+            if re.match(r'^(?:rst:|ESP-ROM:)', line.strip()):
+                self._new_session('esp32_boot_message')
+            stripped = line.strip()
+            if stripped.startswith('#') or re.match(
+                    r'^(?:rst:|boot:|load:|entry|ESP-ROM:)', stripped):
+                # Bound the periodic snapshot; full text remains on raw.
+                if len(self._settings) < 256:
+                    self._settings.append(line)
+                else:
+                    self._settings_truncated = True
+                self._publish_raw(line, stamp=stamp)
+                self._publish_session()
+                return
+            if not stripped:
+                self._publish_raw(line, stamp=stamp)
+                return
+            try:
+                cols = [c.strip() for c in line.split(',')]
+                if len(cols) != 11:
+                    raise ValueError('expected 11 columns')
+                counters = []
+                for index, bits in ((0, 64), (1, 64), (2, 64),
+                                    (4, 64), (5, 16), (6, 16)):
+                    if not re.fullmatch(r'[0-9]+', cols[index]):
+                        raise ValueError('invalid unsigned integer')
+                    value = int(cols[index])
+                    if value >= 2 ** bits:
+                        raise ValueError('integer out of range')
+                    counters.append(value)
+                if cols[3] not in ('0x40', '0x41'):
+                    raise ValueError('unknown sensor address')
+                address = int(cols[3], 16)
+                values = [float(c) for c in cols[7:]]
+                if any(math.isinf(v) for v in values):
+                    raise ValueError('infinite measurement')
+            except ValueError as exc:
+                self._publish_raw(line, stamp=stamp)
+                self.get_logger().warn(
+                    f'Invalid power log row: {exc}', throttle_duration_sec=5.0)
+                return
+            seq, started, duration, epoch, status, diag = counters
+            previous = self._last.get(address)
+            if previous and (seq < previous[0] or started < previous[1]):
+                self._new_session('sensor_counter_regression')
+            self._last[address] = (seq, started)
+            self._publish_raw(line, stamp=stamp)
+            msg = Ina228Measurement()
+            msg.stamp = stamp
+            msg.session_id = self._session_id
+            msg.seq = seq
+            msg.read_start_us = started
+            msg.read_duration_us = duration
+            msg.address = address
+            msg.epoch = epoch
+            msg.status = status
+            msg.diag = diag
+            msg.bus_voltage = values[0]
+            msg.current = values[1] / 1000.0
+            msg.power = values[2] / 1000.0
+            msg.energy = values[3]
+            self._pub_power_log.publish(msg)
 
     # ---- Cleanup ----
 
     def destroy_node(self) -> None:
+        self._discard_fragment()
         if self._ser is not None and self._ser.is_open:
             self._ser.close()
             self.get_logger().info('Serial port closed')

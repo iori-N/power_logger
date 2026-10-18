@@ -3,7 +3,7 @@
 <package format="3">
   <name>power_logger</name>
   <version>0.0.0</version>
-  <description>ESP32 current/voltage/power logger publishing bme_common_msgs/PowerLog</description>
+  <description>ESP32 current/voltage/power logger publishing bme_common_msgs/Ina228Measurement</description>
   <maintainer email="igarashi.jetson@gmail.com">kariko</maintainer>
   <license>TODO: License declaration</license>
 
